@@ -1,0 +1,14 @@
+[pi]
+profiles = ["base"]
+instructions = ["common.md"]
+
+[opencode]
+profiles = ["base"]
+instructions = ["common.md"]
+
+[opencode.skills]
+vault = { auto_invoke = false }
+
+[codex]
+profiles = ["base"]
+instructions = ["common.md"]

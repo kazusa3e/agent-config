@@ -1,0 +1,8 @@
+[skills]
+commit = {}
+grilling = {}
+explain = {}
+guideme = { auto_invoke = false }
+tmux-pane-control = { auto_invoke = false }
+plan = { auto_invoke = false }
+roadmap = { auto_invoke = false }

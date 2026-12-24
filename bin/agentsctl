@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""Generate, apply, and diff per-host agent configuration."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import os
+from pathlib import Path
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import tomllib
+from typing import Any, NoReturn, cast
+
+REPO = Path(__file__).resolve().parent.parent
+SKILLS_DIR = REPO / "skills"
+INSTRUCTIONS_DIR = REPO / "instructions"
+PROFILES_DIR = REPO / "profiles"
+HOSTS_DIR = REPO / "hosts"
+OUT_DIR = REPO / "out"
+
+DISABLE_MODEL_INVOCATION_KEY = "disable-model-invocation"
+TEMP_PREFIX = ".agentsctl-"
+IGNORE = shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
+
+TomlTable = dict[str, Any]
+SKILLS = {
+    path.parent.name for path in SKILLS_DIR.glob("*/SKILL.md") if path.is_file()
+}
+INSTRUCTIONS = {
+    path.name for path in INSTRUCTIONS_DIR.glob("*.md") if path.is_file()
+}
+
+
+class UserError(Exception):
+    pass
+
+
+def fail(message: str) -> NoReturn:
+    raise UserError(message)
+
+
+@dataclass(frozen=True)
+class Agent:
+    directory: str
+    prompt_file: str
+
+
+AGENTS: dict[str, Agent] = {
+    "pi": Agent(".pi/agent", "APPEND_SYSTEM.md"),
+    "opencode": Agent(".config/opencode", "AGENTS.md"),
+    "claude": Agent(".claude", "CLAUDE.md"),
+    "codex": Agent(".codex", "AGENTS.md"),
+}
+
+
+@dataclass(frozen=True)
+class SkillOptions:
+    auto_invoke: bool = True
+
+
+@dataclass(frozen=True)
+class Target:
+    agent: str
+    skills: dict[str, SkillOptions]
+    instructions: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class LinkPlan:
+    remove: tuple[Path, ...]
+    create: tuple[tuple[Path, Path], ...]
+
+
+def table(
+    value: object,
+    label: str,
+    allowed: set[str] | None = None,
+) -> TomlTable:
+    if not isinstance(value, dict):
+        fail(f"{label} must be a table")
+    if allowed is not None:
+        unknown = set(value) - allowed
+        if unknown:
+            fail(f"{label}: unknown fields: {', '.join(sorted(unknown))}")
+    return cast(TomlTable, value)
+
+
+def load_toml(path: Path) -> TomlTable:
+    if not path.is_file():
+        fail(f"missing config: {path}")
+    try:
+        with path.open("rb") as file:
+            return tomllib.load(file)
+    except tomllib.TOMLDecodeError as error:
+        fail(f"{path}: {error}")
+
+
+def merge_skills(
+    selection: dict[str, SkillOptions],
+    raw: object,
+    label: str,
+) -> dict[str, SkillOptions]:
+    skills = table(raw, f"{label}: skills")
+    result = dict(selection)
+
+    for skill, settings in skills.items():
+        if skill not in SKILLS:
+            fail(f"{label}: no such skill: {skill}")
+        values = table(
+            settings,
+            f"{label}/{skill}: settings",
+            {"auto_invoke"},
+        )
+        current = result.get(skill, SkillOptions())
+        auto_invoke = values.get("auto_invoke", current.auto_invoke)
+        if not isinstance(auto_invoke, bool):
+            fail(f"{label}/{skill}: auto_invoke must be a boolean")
+        result[skill] = SkillOptions(auto_invoke=auto_invoke)
+
+    return result
+
+
+def parse_names(raw: object, label: str, description: str) -> list[str]:
+    if not isinstance(raw, list) or not all(isinstance(name, str) for name in raw):
+        fail(f"{label}: {description}")
+    return cast(list[str], raw)
+
+
+def load_profile(name: str) -> TomlTable:
+    path = PROFILES_DIR / f"{name}.toml"
+    if not path.is_file():
+        fail(f"unknown profile {name!r}")
+    data = load_toml(path)
+    table(data, f"profile {name}", {"skills"})
+    return table(data.get("skills", {}), f"profile {name}: skills")
+
+
+def parse_instructions(raw: object, label: str) -> tuple[str, ...]:
+    names = parse_names(
+        raw, label, "instructions must be a list of Markdown filenames"
+    )
+    unknown = set(names) - INSTRUCTIONS
+    if unknown:
+        fail(f"{label}: no such instructions: {', '.join(sorted(unknown))}")
+    return tuple(dict.fromkeys(names))
+
+
+def load_host(name: str) -> list[Target]:
+    known = sorted(path.stem for path in HOSTS_DIR.glob("*.toml") if path.is_file())
+    if name not in known:
+        fail(f"unknown host {name!r}, known hosts: {', '.join(known)}")
+
+    targets: list[Target] = []
+    for agent, raw in load_toml(HOSTS_DIR / f"{name}.toml").items():
+        if agent not in AGENTS:
+            fail(f"host {name}: unknown agent {agent!r}")
+        options = table(
+            raw,
+            f"host {name}/{agent}: configuration",
+            {"profiles", "instructions", "skills"},
+        )
+
+        profiles = parse_names(
+            options.get("profiles", []),
+            f"{name}/{agent}",
+            "profiles must be a list of names",
+        )
+        selection: dict[str, SkillOptions] = {}
+        for profile in profiles:
+            selection = merge_skills(
+                selection, load_profile(profile), f"profile {profile}"
+            )
+
+        selection = merge_skills(
+            selection,
+            options.get("skills", {}),
+            f"{name}/{agent}",
+        )
+        instructions = parse_instructions(
+            options.get("instructions", []), f"{name}/{agent}"
+        )
+        targets.append(Target(agent, selection, instructions))
+
+    return targets
+
+
+def current_host() -> str:
+    return socket.gethostname().split(".")[0]
+
+
+def set_disable_model_invocation(
+    text: str, disabled: bool, label: str
+) -> str:
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].rstrip("\r\n") != "---":
+        if disabled:
+            fail(f"{label}: cannot apply auto_invoke = false without frontmatter")
+        return text
+
+    end = next(
+        (
+            index
+            for index in range(1, len(lines))
+            if lines[index].rstrip("\r\n") == "---"
+        ),
+        None,
+    )
+    if end is None:
+        if disabled:
+            fail(
+                f"{label}: cannot apply auto_invoke = false "
+                "with unterminated frontmatter"
+            )
+        return text
+
+    frontmatter = [
+        line
+        for line in lines[1:end]
+        if not line.startswith(f"{DISABLE_MODEL_INVOCATION_KEY}:")
+    ]
+    if disabled:
+        newline = "\r\n" if lines[0].endswith("\r\n") else "\n"
+        frontmatter.append(f"{DISABLE_MODEL_INVOCATION_KEY}: true{newline}")
+    return "".join([lines[0], *frontmatter, *lines[end:]])
+
+
+def render_skill(
+    agent: str,
+    skill: str,
+    options: SkillOptions,
+    skill_dir: Path,
+) -> None:
+    shutil.copytree(SKILLS_DIR / skill, skill_dir, ignore=IGNORE)
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.chmod(skill_file.stat().st_mode | stat.S_IWUSR)
+
+    with skill_file.open("r", encoding="utf-8", newline="") as file:
+        text = file.read()
+    disabled = agent != "codex" and not options.auto_invoke
+    with skill_file.open("w", encoding="utf-8", newline="") as file:
+        file.write(set_disable_model_invocation(text, disabled, f"{agent}/{skill}"))
+
+    if agent == "codex" and not options.auto_invoke:
+        metadata = skill_dir / "agents" / "openai.yaml"
+        if metadata.exists():
+            fail(
+                f"{agent}/{skill}: auto_invoke = false "
+                "conflicts with the source agents/openai.yaml"
+            )
+        metadata.parent.mkdir(exist_ok=True)
+        metadata.write_text(
+            "policy:\n  allow_implicit_invocation: false\n",
+            encoding="utf-8",
+        )
+
+
+def render_tree(targets: list[Target], destination: Path) -> None:
+    destination.mkdir(parents=True)
+    for target in targets:
+        spec = AGENTS[target.agent]
+        agent_dir = destination / target.agent
+        agent_dir.mkdir()
+
+        if target.skills:
+            skills_dir = agent_dir / "skills"
+            skills_dir.mkdir()
+            for skill, options in sorted(target.skills.items()):
+                render_skill(
+                    target.agent,
+                    skill,
+                    options,
+                    skills_dir / skill,
+                )
+
+        if target.instructions:
+            fragments = [
+                (INSTRUCTIONS_DIR / filename)
+                .read_text(encoding="utf-8")
+                .rstrip("\n")
+                for filename in target.instructions
+            ]
+            (agent_dir / spec.prompt_file).write_text(
+                "\n\n".join(fragments) + "\n", encoding="utf-8"
+            )
+
+
+def check_output_path() -> None:
+    if OUT_DIR.is_symlink():
+        fail(f"refusing to use symlink as output directory: {OUT_DIR}")
+    if os.path.lexists(OUT_DIR) and not OUT_DIR.is_dir():
+        fail(f"refusing to replace non-directory output path: {OUT_DIR}")
+
+
+def publish(staged: Path) -> None:
+    if OUT_DIR.exists():
+        OUT_DIR.rename(staged.parent / "previous")
+    staged.rename(OUT_DIR)
+
+
+def link_target(link: Path) -> Path | None:
+    if not link.is_symlink():
+        return None
+    return Path(os.path.abspath(link.parent.resolve() / link.readlink()))
+
+
+def is_managed_target(target: Path | None) -> bool:
+    return target is not None and target.is_relative_to(OUT_DIR)
+
+
+def desired_links(targets: list[Target], home: Path) -> dict[Path, Path]:
+    desired: dict[Path, Path] = {}
+    for target in targets:
+        spec = AGENTS[target.agent]
+        directory = home / spec.directory
+        if target.instructions:
+            desired[directory / spec.prompt_file] = (
+                OUT_DIR / target.agent / spec.prompt_file
+            )
+        for skill in target.skills:
+            desired[directory / "skills" / skill] = (
+                OUT_DIR / target.agent / "skills" / skill
+            )
+    return desired
+
+
+def plan_links(targets: list[Target], home: Path) -> LinkPlan:
+    desired = desired_links(targets, home)
+    removals: list[Path] = []
+    replaced_dirs: set[Path] = set()
+
+    for spec in AGENTS.values():
+        directory = home / spec.directory
+        skills_dir = directory / "skills"
+        if is_managed_target(link_target(skills_dir)):
+            removals.append(skills_dir)
+            replaced_dirs.add(skills_dir)
+        elif any(path.parent == skills_dir for path in desired) and (
+            skills_dir.is_symlink()
+            or (os.path.lexists(skills_dir) and not skills_dir.is_dir())
+        ):
+            fail(f"skills path must be a directory: {skills_dir}")
+
+        prompt = directory / spec.prompt_file
+        if prompt not in desired and is_managed_target(link_target(prompt)):
+            removals.append(prompt)
+
+        if (
+            skills_dir not in replaced_dirs
+            and not skills_dir.is_symlink()
+            and skills_dir.is_dir()
+        ):
+            for child in sorted(skills_dir.iterdir()):
+                if child not in desired and is_managed_target(link_target(child)):
+                    removals.append(child)
+
+    creations: list[tuple[Path, Path]] = []
+    for path, target in sorted(desired.items()):
+        current = link_target(path)
+        if current == target:
+            continue
+        if path.parent not in replaced_dirs and os.path.lexists(path):
+            if current is None:
+                fail(f"path already exists: {path}")
+            if not is_managed_target(current):
+                fail(f"path already links elsewhere: {path} -> {current}")
+            removals.append(path)
+        creations.append((path, target))
+
+    return LinkPlan(tuple(removals), tuple(creations))
+
+
+def apply_links(plan: LinkPlan) -> None:
+    for path in plan.remove:
+        path.unlink()
+    for path, target in plan.create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.symlink_to(target)
+
+
+def cmd_check() -> None:
+    for path in sorted(PROFILES_DIR.glob("*.toml")):
+        merge_skills({}, load_profile(path.stem), f"profile {path.stem}")
+    for path in sorted(HOSTS_DIR.glob("*.toml")):
+        load_host(path.stem)
+    print("Configuration validation passed.")
+
+
+def cmd_apply(host_name: str | None) -> None:
+    host = host_name or current_host()
+    targets = load_host(host)
+    check_output_path()
+    links = plan_links(targets, Path.home())
+
+    with TemporaryDirectory(prefix=TEMP_PREFIX, dir=REPO) as directory:
+        staged = Path(directory) / "out"
+        render_tree(targets, staged)
+        publish(staged)
+        apply_links(links)
+    print(f"rendered {host} to {OUT_DIR}")
+
+
+def cmd_diff(host_name: str | None) -> None:
+    host = host_name or current_host()
+    check_output_path()
+    targets = load_host(host)
+
+    with TemporaryDirectory(prefix=TEMP_PREFIX, dir=REPO) as directory:
+        root = Path(directory)
+        target = root / "target"
+        render_tree(targets, target)
+        installed = root / "out"
+        if OUT_DIR.exists():
+            installed.symlink_to(OUT_DIR, target_is_directory=True)
+            message = f"Comparing deployed out/ with target state for host {host}."
+        else:
+            installed.mkdir()
+            message = f"out/ does not exist; showing target state for host {host}."
+        print(message, flush=True)
+
+        result = subprocess.run(
+            ["diff", "-ruN", "out", "target"], cwd=root, check=False
+        )
+        if result.returncode == 0:
+            print("No differences.")
+        elif result.returncode != 1:
+            fail(f"diff failed with status {result.returncode}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="agentsctl", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("check", help="validate all TOML configurations")
+    apply_parser = commands.add_parser(
+        "apply", help="generate a host's configuration and link the agents"
+    )
+    diff_parser = commands.add_parser(
+        "diff", help="compare deployed output with the current repository"
+    )
+    host_help = "host name (default: local hostname)"
+    apply_parser.add_argument("host", nargs="?", help=host_help)
+    diff_parser.add_argument("host", nargs="?", help=host_help)
+
+    args = parser.parse_args()
+    try:
+        match args.command:
+            case "check":
+                cmd_check()
+            case "apply":
+                cmd_apply(args.host)
+            case "diff":
+                cmd_diff(args.host)
+    except (UserError, OSError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main()

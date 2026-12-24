@@ -1,0 +1,15 @@
+[pi]
+profiles = ["base"]
+instructions = ["common.md"]
+
+[opencode]
+profiles = ["base"]
+instructions = ["common.md"]
+
+[claude]
+profiles = ["base"]
+instructions = ["common.md"]
+
+[codex]
+profiles = ["base"]
+instructions = ["common.md"]
